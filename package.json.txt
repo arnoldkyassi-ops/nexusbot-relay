@@ -1,0 +1,266 @@
+/**
+ * NexusBot Binance Relay Server
+ * 
+ * A lightweight proxy that forwards requests from your OnSpace Cloud edge
+ * functions to the Binance API. Deploy this on a VPS in a Binance-supported
+ * region (Singapore, Mumbai, São Paulo, etc.) to bypass geo-restrictions.
+ * 
+ * Usage:
+ *   RELAY_SECRET=your-secret-here PORT=3001 node server.js
+ * 
+ * The edge function sends POST /relay with { url, method, headers, body }
+ * and this server forwards the request to Binance, returning the response.
+ */
+
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+
+const PORT = parseInt(process.env.PORT || '3001', 10);
+const RELAY_SECRET = process.env.RELAY_SECRET || '';
+const RELAY_REGION = process.env.RELAY_REGION || 'unknown';
+
+if (!RELAY_SECRET) {
+  console.error('WARNING: RELAY_SECRET is not set. Set it for security.');
+}
+
+// Simple rate limiter: max 120 requests per minute per IP
+const rateLimits = new Map();
+const RATE_LIMIT = 120;
+const RATE_WINDOW = 60000;
+
+function isRateLimited(ip) {
+  const now = Date.now();
+  const entry = rateLimits.get(ip);
+  if (!entry || now - entry.windowStart > RATE_WINDOW) {
+    rateLimits.set(ip, { windowStart: now, count: 1 });
+    return false;
+  }
+  entry.count++;
+  if (entry.count > RATE_LIMIT) return true;
+  return false;
+}
+
+// Clean up rate limit entries every 5 minutes
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of rateLimits) {
+    if (now - entry.windowStart > RATE_WINDOW * 2) rateLimits.delete(ip);
+  }
+}, 300000);
+
+function parseBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 1048576) { // 1MB limit
+        reject(new Error('Body too large'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(body));
+      } catch {
+        reject(new Error('Invalid JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function fetchUrl(url, method, headers, body) {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(url);
+    const isHttps = parsedUrl.protocol === 'https:';
+    const lib = isHttps ? https : http;
+
+    const opts = {
+      hostname: parsedUrl.hostname,
+      port: parsedUrl.port || (isHttps ? 443 : 80),
+      path: parsedUrl.pathname + parsedUrl.search,
+      method: method || 'GET',
+      headers: { ...headers },
+      timeout: 15000,
+      // TLS 1.2+ enforced by default in modern Node.js
+    };
+
+    // Remove host header conflicts
+    delete opts.headers['host'];
+    delete opts.headers['Host'];
+
+    const req = lib.request(opts, (res) => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: data,
+        });
+      });
+    });
+
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Request timed out (15s)'));
+    });
+
+    req.on('error', (err) => {
+      reject(err);
+    });
+
+    if (body && method !== 'GET' && method !== 'HEAD') {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+function sendJson(res, status, data) {
+  const json = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'content-type, x-relay-secret',
+    'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+  });
+  res.end(json);
+}
+
+const server = http.createServer(async (req, res) => {
+  // CORS preflight
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'content-type, x-relay-secret',
+      'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+      'Access-Control-Max-Age': '86400',
+    });
+    return res.end();
+  }
+
+  const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress;
+
+  // Health check
+  if (req.url === '/health' && req.method === 'GET') {
+    return sendJson(res, 200, {
+      status: 'ok',
+      region: RELAY_REGION,
+      uptime: Math.floor(process.uptime()),
+      timestamp: Date.now(),
+    });
+  }
+
+  // IP check — returns the relay server's view of the requester's IP
+  if (req.url === '/ip' && req.method === 'GET') {
+    return sendJson(res, 200, { ip: clientIp });
+  }
+
+  // Outbound IP check — what IP does Binance see?
+  if (req.url === '/outbound-ip' && req.method === 'GET') {
+    try {
+      const result = await fetchUrl('https://api.ipify.org?format=json', 'GET', {}, null);
+      const parsed = JSON.parse(result.body);
+      return sendJson(res, 200, {
+        outboundIp: parsed.ip,
+        region: RELAY_REGION,
+        message: 'This is the IP that Binance will see. Whitelist this in your API key settings.',
+      });
+    } catch (err) {
+      return sendJson(res, 500, { error: `Failed to detect outbound IP: ${err.message}` });
+    }
+  }
+
+  // Relay endpoint
+  if (req.url === '/relay' && req.method === 'POST') {
+    // Rate limit
+    if (isRateLimited(clientIp)) {
+      return sendJson(res, 429, { error: 'Rate limit exceeded. Max 120 requests/minute.' });
+    }
+
+    // Verify relay secret
+    const secret = req.headers['x-relay-secret'];
+    if (RELAY_SECRET && secret !== RELAY_SECRET) {
+      return sendJson(res, 403, { error: 'Invalid relay secret' });
+    }
+
+    let payload;
+    try {
+      payload = await parseBody(req);
+    } catch (err) {
+      return sendJson(res, 400, { error: `Bad request: ${err.message}` });
+    }
+
+    const { url, method = 'GET', headers = {}, body } = payload;
+
+    if (!url) {
+      return sendJson(res, 400, { error: 'Missing "url" in request body' });
+    }
+
+    // Only allow Binance API URLs
+    const allowedHosts = [
+      'api.binance.com', 'api1.binance.com', 'api2.binance.com',
+      'api3.binance.com', 'api4.binance.com', 'fapi.binance.com',
+      'dapi.binance.com', 'testnet.binancefuture.com',
+    ];
+
+    try {
+      const parsedUrl = new URL(url);
+      if (!allowedHosts.includes(parsedUrl.hostname)) {
+        return sendJson(res, 403, { error: `Blocked: only Binance API URLs allowed. Got: ${parsedUrl.hostname}` });
+      }
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid URL' });
+    }
+
+    try {
+      console.log(`[relay] ${method} ${url.substring(0, 100)}`);
+      const result = await fetchUrl(url, method, headers, body);
+
+      // Forward the response status and body
+      res.writeHead(result.status, {
+        'Content-Type': result.headers['content-type'] || 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'content-type, x-relay-secret',
+      });
+      res.end(result.body);
+    } catch (err) {
+      console.error(`[relay] Error: ${err.message}`);
+      return sendJson(res, 502, {
+        error: `Relay request failed: ${err.message}`,
+        hint: 'The relay server could not reach Binance. Check network connectivity.',
+      });
+    }
+    return;
+  }
+
+  // 404 for anything else
+  sendJson(res, 404, { error: 'Not found. Use POST /relay, GET /health, or GET /outbound-ip' });
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`
+╔══════════════════════════════════════════════════╗
+║       NexusBot Binance Relay Server              ║
+╠══════════════════════════════════════════════════╣
+║  Port:      ${String(PORT).padEnd(37)}║
+║  Region:    ${RELAY_REGION.padEnd(37)}║
+║  Secret:    ${RELAY_SECRET ? 'Configured ✓'.padEnd(37) : 'NOT SET ⚠️'.padEnd(37)}║
+║                                                  ║
+║  Endpoints:                                      ║
+║    POST /relay       → Forward to Binance        ║
+║    GET  /health      → Health check              ║
+║    GET  /outbound-ip → Show outbound IP          ║
+╚══════════════════════════════════════════════════╝
+  `);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[FATAL] Uncaught exception:', err.message);
+});
+
+process.on('unhandledRejection', (err) => {
+  console.error('[FATAL] Unhandled rejection:', err);
+});
